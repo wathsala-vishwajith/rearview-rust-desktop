@@ -1,12 +1,18 @@
 [package]
-name = "rearview-mirror"
-version = "0.2.0"
+name = "camera-mirror"
+version = "0.3.0"
 edition = "2024"
 
 [dependencies]
-gpui = "0.3.0"
-gpui_platform = { version = "0.3", features = ["font-kit"] } 
-nokhwa = { version = "0.10", features = ["input-native"] }
-image = "0.25"
+gpui = "0.3"              
+gpui_platform = { version = "0.3", features = ["font-kit", "wayland", "x11"] }
 flume = "0.11"
+image = "0.25"
+nokhwa = { version = "0.10", features = ["input-native"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["AVCaptureSession", "AVCaptureDevice", "AVCaptureVideoPreviewLayer"] }
+gpui-kit = "1.1"             
