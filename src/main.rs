@@ -1,5 +1,5 @@
 use gpui::{
-    actions, div, img, prelude::*, px, size, App, Bounds, Context, KeyBinding, Menu, MenuItem,
+    actions, div, img, point, prelude::*, px, size, App, Bounds, Context,
     ObjectFit, Render, RenderImage, Task, Window, WindowBounds, WindowOptions,
 };
 use nokhwa::{
@@ -9,278 +9,153 @@ use nokhwa::{
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-actions!(
-    mirror,
-    [StartCamera, StopCamera, ToggleAlwaysOnTop, QuitApp]
-);
+actions!(mirror, [QuitApp]);
 
-// One camera picture, already mirrored and in GPUI's pixel order (BGRA).
-struct RawFrame {
-    width: u32,
-    height: u32,
-    bgra: Vec<u8>,
+struct CameraView {
+    frame: Option<Arc<RenderImage>>,
+    _task: Task<()>,
+    _camera_thread: Option<JoinHandle<()>>,
 }
 
-// Data shared between the camera thread and the UI.
-#[derive(Default)]
-struct Shared {
-    frame: Mutex<Option<RawFrame>>, // newest picture, if any
-    status: Mutex<String>,          // text for errors and progress
-}
-
-struct RearviewMirror {
-    running: bool,
-    always_on_top: bool,
-    stop_flag: Arc<AtomicBool>,
-    capture_thread: Option<JoinHandle<()>>,
-    shared: Arc<Shared>,
-    image: Option<Arc<RenderImage>>, // picture on screen now
-    poll_task: Option<Task<()>>,     // timer that redraws the window
-}
-
-impl RearviewMirror {
-    fn new() -> Self {
-        Self {
-            running: false,
-            always_on_top: false,
-            stop_flag: Arc::new(AtomicBool::new(false)),
-            capture_thread: None,
-            shared: Arc::new(Shared::default()),
-            image: None,
-            poll_task: None,
-        }
-    }
-
-    fn start(&mut self, cx: &mut Context<Self>) {
-        if self.running {
-            return;
-        }
-        self.stop_flag.store(false, Ordering::SeqCst);
-        *self.shared.frame.lock().unwrap() = None;
-        *self.shared.status.lock().unwrap() = "Starting camera...".to_string();
-
-        let stop = self.stop_flag.clone();
-        let shared = self.shared.clone();
-        self.capture_thread = Some(thread::spawn(move || capture_loop(stop, shared)));
-
-        // Timer: ask GPUI to redraw about 30 times per second.
-        self.poll_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(33))
-                    .await;
-                // Error means the view is gone. Then stop the loop.
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
-                    break;
-                }
-            }
-        }));
-
-        self.running = true;
-        cx.notify();
-    }
-
-    // Takes `&mut App`, so it also works from `observe_release`.
-    fn stop(&mut self, cx: &mut App) {
-        self.stop_flag.store(true, Ordering::SeqCst);
-        self.poll_task = None; // dropping a Task cancels it
-        if let Some(handle) = self.capture_thread.take() {
-            let _ = handle.join();
-        }
-        *self.shared.frame.lock().unwrap() = None;
-        if let Some(old) = self.image.take() {
-            cx.drop_image(old, None); // free the GPU memory
-        }
-        self.running = false;
-    }
-}
-
-// Runs on its own thread. Reads the camera until `stop` is true.
-fn capture_loop(stop: Arc<AtomicBool>, shared: Arc<Shared>) {
-    let set_status = |msg: &str| *shared.status.lock().unwrap() = msg.to_string();
-
-    if !nokhwa::nokhwa_check() {
-        set_status("No camera permission yet. Allow it, then press Start Camera again.");
-        return;
-    }
-
-    let format = RequestedFormat::new::<RgbAFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
-    let mut camera = match Camera::new(CameraIndex::Index(0), format) {
-        Ok(c) => c,
-        Err(e) => {
-            set_status(&format!("Cannot open camera: {e}"));
-            return;
-        }
-    };
-    if let Err(e) = camera.open_stream() {
-        set_status(&format!("Cannot start stream: {e}"));
-        return;
-    }
-    set_status("Waiting for first frame...");
-
-    while !stop.load(Ordering::SeqCst) {
-        match camera.frame() {
-            Ok(buffer) => match buffer.decode_image::<RgbAFormat>() {
-                Ok(rgba) => {
-                    let (w, h) = (rgba.width(), rgba.height());
-                    let bgra = mirror_rgba_to_bgra(rgba.as_raw(), w as usize, h as usize);
-                    *shared.frame.lock().unwrap() = Some(RawFrame {
-                        width: w,
-                        height: h,
-                        bgra,
-                    });
-                }
-                Err(e) => set_status(&format!("Decode error: {e}")),
-            },
-            Err(e) => {
-                set_status(&format!("Frame error: {e}"));
-                thread::sleep(Duration::from_millis(100));
-            }
-        }
-    }
-    let _ = camera.stop_stream();
-}
-
-// Flip left-right (mirror) and swap red/blue (GPUI wants BGRA).
-fn mirror_rgba_to_bgra(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let stride = width * 4;
-    let mut out = vec![0u8; rgba.len()];
-    for y in 0..height {
-        let src = &rgba[y * stride..(y + 1) * stride];
-        let dst = &mut out[y * stride..(y + 1) * stride];
-        for x in 0..width {
-            let s = x * 4;
-            let d = (width - 1 - x) * 4;
-            dst[d] = src[s + 2]; // blue
-            dst[d + 1] = src[s + 1]; // green
-            dst[d + 2] = src[s]; // red
-            dst[d + 3] = src[s + 3]; // alpha
-        }
-    }
-    out
-}
-
-impl Render for RearviewMirror {
-    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // Take the newest camera frame and turn it into a GPUI image.
-        let newest = self.shared.frame.lock().unwrap().take();
-        if let Some(f) = newest {
-            if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.bgra) {
-                let new_image = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                if let Some(old) = self.image.replace(new_image) {
-                    let _ = window.drop_image(old); // free the old picture
-                }
-            }
-        }
-
-        let content = if let (true, Some(image)) = (self.running, self.image.clone()) {
-            img(image)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
+impl Render for CameraView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(frame) = &self.frame {
+            img(frame.clone())
+                .w_full()
+                .h_full()
+                .object_fit(ObjectFit::Cover)
                 .into_any_element()
         } else {
-            let text = if self.running {
-                self.shared.status.lock().unwrap().clone()
-            } else {
-                "Camera stopped".to_string()
-            };
             div()
-                .text_color(gpui::white())
-                .child(text)
+                .w_full()
+                .h_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .text_xl()
+                .text_color(gpui::rgb(0xffffff))
+                .child("Waiting for camera…")
                 .into_any_element()
-        };
-
-        div()
-            .size_full()
-            .bg(gpui::black())
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(content)
+        }
     }
 }
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
-        // macOS only: ask the user for camera permission.
-        #[cfg(target_os = "macos")]
-        nokhwa::nokhwa_initialize(|granted| {
-            println!("camera permission granted: {granted}");
+        // Bounded channel: capacity 1 means at most one frame is in flight.
+        let (frame_tx, frame_rx) = flume::bounded::<Arc<RenderImage>>(1);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_for_thread = stop.clone();
+        let stop_for_quit = stop.clone();
+
+        // Camera capture thread.
+        let camera_thread = thread::spawn(move || {
+            let format = RequestedFormat::new::<RgbAFormat>(
+                RequestedFormatType::AbsoluteHighestFrameRate,
+            );
+
+            let mut camera = match Camera::new(CameraIndex::Index(0), format) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("failed to open camera: {e}");
+                    return;
+                }
+            };
+
+            if let Err(e) = camera.open_stream() {
+                eprintln!("failed to open stream: {e}");
+                return;
+            }
+
+            let mut bgra_scratch: Vec<u8> = Vec::new();
+
+            while !stop_for_thread.load(Ordering::Relaxed) {
+                let frame = match camera.frame() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        eprintln!("frame error: {e}");
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                };
+
+                let mut rgba = match frame.decode_image::<RgbAFormat>() {
+                    Ok(img) => img.into_raw(),
+                    Err(e) => {
+                        eprintln!("decode error: {e}");
+                        continue;
+                    }
+                };
+
+                // Swap R and B in-place. GPUI's RenderImage expects BGRA.
+                for px in rgba.chunks_exact_mut(4) {
+                    px.swap(0, 2);
+                }
+
+                bgra_scratch.clear();
+                bgra_scratch.extend_from_slice(&rgba);
+
+                let width = frame.resolution().width();
+                let height = frame.resolution().height();
+
+                let image_buffer = match image::RgbaImage::from_raw(width, height, rgba) {
+                    Some(buf) => buf,
+                    None => {
+                        eprintln!("buffer size mismatch");
+                        continue;
+                    }
+                };
+
+                let render_image =
+                    Arc::new(RenderImage::new(vec![image::Frame::new(image_buffer)]));
+
+                let _ = frame_tx.try_send(render_image);
+            }
+
+            let _ = camera.stop_stream();
         });
 
-        cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
-
-        cx.set_menus(vec![
-            Menu {
-                name: "Rearview Mirror".into(),
-                disabled: false,
-                items: vec![
-                    MenuItem::action("Always on Top", ToggleAlwaysOnTop),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit Application", QuitApp),
-                ],
-            },
-            Menu {
-                name: "Camera".into(),
-                disabled: false,
-                items: vec![
-                    MenuItem::action("Start Camera", StartCamera),
-                    MenuItem::action("Stop Camera", StopCamera),
-                ],
-            },
-        ]);
-
-        let bounds = Bounds::centered(None, size(px(640.0), px(360.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| {
-                let view = cx.new(|_| RearviewMirror::new());
-
-                window.on_window_should_close(cx, |_, _| true);
-                cx.observe_release(&view, |mirror, cx| mirror.stop(cx))
-                    .detach();
-
-                let view_handle = view.clone();
-                cx.on_action(move |_: &StartCamera, cx| {
-                    view_handle.update(cx, |m, cx| m.start(cx));
-                });
-
-                let view_handle = view.clone();
-                cx.on_action(move |_: &StopCamera, cx| {
-                    view_handle.update(cx, |m, cx| {
-                        m.stop(cx);
+        // GPUI task that pumps frames from the channel into the view.
+        let view = cx.new(|cx| {
+            let task = cx.spawn(async move |this, cx| {
+                while let Ok(frame) = frame_rx.recv_async().await {
+                    this.update(cx, |view: &mut CameraView, cx| {
+                        view.frame = Some(frame);
                         cx.notify();
-                    });
-                });
+                    })
+                    .ok();
+                }
+            });
 
-                let view_handle = view.clone();
-                cx.on_action(move |_: &ToggleAlwaysOnTop, cx| {
-                    view_handle.update(cx, |m, cx| {
-                        m.always_on_top = !m.always_on_top;
-                        // Apply platform top-most window flag here.
-                        cx.notify();
-                    });
-                });
+            CameraView {
+                frame: None,
+                _task: task,
+                _camera_thread: Some(camera_thread),
+            }
+        });
 
-                let view_handle = view.clone();
-                cx.on_action(move |_: &QuitApp, cx| {
-                    view_handle.update(cx, |m, cx| m.stop(cx)); // turn the camera off first
-                    cx.quit();
-                });
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
 
-                view
-            },
-        )
-        .detach_and_log_err(cx);
+        cx.open_window(options, |_window, _cx| view)
+            .detach_and_log_err(cx);
 
-        cx.activate(true);
+        // Clone inside the FnMut closure so the returned future owns its Arc.
+        cx.on_app_quit(move |_| {
+            let stop = stop_for_quit.clone();
+            async move {
+                stop.store(true, Ordering::Relaxed);
+            }
+        })
+        .detach();
     });
 }

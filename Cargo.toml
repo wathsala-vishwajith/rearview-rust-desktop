@@ -1,10 +1,12 @@
 [package]
 name = "rearview-mirror"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 
 [dependencies]
 gpui = "0.3.0"
-gpui_platform = "0.3.0"
+gpui_platform = { version = "0.3", features = ["font-kit"] } 
 nokhwa = { version = "0.10", features = ["input-native"] }
 image = "0.25"
+flume = "0.11"
+
