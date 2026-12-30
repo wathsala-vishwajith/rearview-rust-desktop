@@ -135,6 +135,29 @@ impl Drop for MacosCameraPreview {
     }
 }
 
+/// Sets whether the main application window floats above normal windows.
+pub fn set_always_on_top(always_on_top: bool) {
+    const NS_NORMAL_WINDOW_LEVEL: isize = 0;
+    const NS_FLOATING_WINDOW_LEVEL: isize = 3;
+
+    let level = if always_on_top {
+        NS_FLOATING_WINDOW_LEVEL
+    } else {
+        NS_NORMAL_WINDOW_LEVEL
+    };
+
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let mut window: *mut AnyObject = msg_send![app, mainWindow];
+        if window.is_null() {
+            window = msg_send![app, keyWindow];
+        }
+        if !window.is_null() {
+            let _: () = msg_send![window, setLevel: level];
+        }
+    }
+}
+
 /// Returns the first available video capture device.
 fn discover_camera() -> Option<Retained<AVCaptureDevice>> {
     let device_types = unsafe {

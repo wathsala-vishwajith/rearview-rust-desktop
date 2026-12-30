@@ -1,5 +1,6 @@
 mod fallback;
 mod macos;
+#[cfg(not(target_os = "macos"))]
 mod shared;
 
 #[cfg(not(target_os = "macos"))]
@@ -11,11 +12,31 @@ use std::sync::{
 #[cfg(not(target_os = "macos"))]
 use gpui::{img, ObjectFit, RenderImage, Task};
 use gpui::{
-    actions, div, point, prelude::*, px, size, App, Bounds, Context, Render, Window,
-    WindowBounds, WindowOptions,
+    actions, div, point, prelude::*, px, size, App, Bounds, Context, Global, KeyBinding, Menu,
+    MenuItem, Render, SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 
-actions!(mirror, [QuitApp]);
+actions!(mirror, [QuitApp, ToggleAlwaysOnTop]);
+
+struct AppState {
+    always_on_top: bool,
+}
+
+impl Global for AppState {}
+
+fn set_app_menus(cx: &mut App) {
+    let always_on_top = cx.global::<AppState>().always_on_top;
+    cx.set_menus([
+        Menu::new("Rearview").items([
+            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::separator(),
+            MenuItem::action("Quit Rearview", QuitApp),
+        ]),
+        Menu::new("Window").items([
+            MenuItem::action("Always on Top", ToggleAlwaysOnTop).checked(always_on_top),
+        ]),
+    ]);
+}
 
 // ---------------------------------------------------------------------------
 // GPUI view for the fallback path (Windows / Linux)
@@ -85,9 +106,40 @@ impl Render for MacosCameraView {
 
 fn main() {
     gpui_platform::application().run(|cx: &mut App| {
+        cx.set_global(AppState {
+            always_on_top: false,
+        });
+        cx.on_action(|_: &QuitApp, cx| {
+            cx.quit();
+        });
+        cx.on_action(|_: &ToggleAlwaysOnTop, cx| {
+            let always_on_top = {
+                let state = cx.global_mut::<AppState>();
+                state.always_on_top = !state.always_on_top;
+                state.always_on_top
+            };
+            set_app_menus(cx);
+            #[cfg(target_os = "macos")]
+            macos::set_always_on_top(always_on_top);
+            #[cfg(not(target_os = "macos"))]
+            let _ = always_on_top;
+        });
+        cx.bind_keys([KeyBinding::new("cmd-q", QuitApp, None)]);
+        set_app_menus(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(720.)));
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Rearview".into()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
 
