@@ -7,20 +7,22 @@ use std::sync::{
     Arc,
 };
 
-use gpui::{App, Context, NativeView, Window};
+use gpui::{App, NativeView, Window};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{class, msg_send};
 use objc2_av_foundation::{
-    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceInput, AVCaptureDevicePosition,
-    AVCaptureDeviceType, AVCaptureSession, AVCaptureVideoPreviewLayer, AVMediaType,
+    AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceInput,
+    AVCaptureDevicePosition, AVCaptureDeviceTypeBuiltInWideAngleCamera,
+    AVCaptureDeviceTypeExternal, AVCaptureSession, AVCaptureVideoPreviewLayer,
+    AVLayerVideoGravityResizeAspectFill, AVMediaTypeVideo,
 };
-use objc2_foundation::NSArray;
+use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize};
 
 /// Owns the native preview layer and its `NativeView` handle.
 pub struct MacosCameraPreview {
     session: Retained<AVCaptureSession>,
-    preview_layer: Retained<AVCaptureVideoPreviewLayer>,
+    _preview_layer: Retained<AVCaptureVideoPreviewLayer>,
     native_view: NativeView,
     stop: Arc<AtomicBool>,
 }
@@ -30,7 +32,7 @@ impl MacosCameraPreview {
     /// and embeds it into the GPUI window.
     ///
     /// Must be called on the main thread.
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Result<Self, String> {
+    pub fn new(window: &mut Window, cx: &mut App) -> Result<Self, String> {
         let session = unsafe { AVCaptureSession::new() };
 
         // 1. Discover a video capture device (prefer built-in wide angle, fall back to external).
@@ -42,7 +44,7 @@ impl MacosCameraPreview {
         }
         .map_err(|e| format!("failed to create camera input: {e:?}"))?;
 
-        if !session.canAddInput(&input) {
+        if !unsafe { session.canAddInput(&input) } {
             return Err("session cannot add camera input".into());
         }
         unsafe {
@@ -54,17 +56,19 @@ impl MacosCameraPreview {
             AVCaptureVideoPreviewLayer::layerWithSession(&session)
         };
         // Aspect-fill is the native equivalent of ObjectFit::Cover.
-        unsafe {
-            let _: () = msg_send![&*preview_layer, setVideoGravity: &*ns_string(c"resizeAspectFill")];
+        if let Some(gravity) = unsafe { AVLayerVideoGravityResizeAspectFill } {
+            unsafe {
+                preview_layer.setVideoGravity(gravity);
+            }
         }
 
         // 4. Create a plain NSView that will host the layer.
         //    The layer fills the view's bounds and resizes with it.
         let ns_view: Retained<AnyObject> = unsafe {
             let view: *mut AnyObject = msg_send![class!(NSView), alloc];
-            let view: *mut AnyObject = msg_send![view, initWithFrame: CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(640.0, 480.0),
+            let view: *mut AnyObject = msg_send![view, initWithFrame: NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(640.0, 480.0),
             )];
             let view = Retained::from_raw(view).unwrap();
             let _: () = msg_send![&*view, setWantsLayer: true];
@@ -87,23 +91,33 @@ impl MacosCameraPreview {
 
         let stop = Arc::new(AtomicBool::new(false));
 
-        // 6. Start the session on a background queue (startRunning is blocking).
-        let session_clone = session.clone();
+        // 6. Start the session on a background thread (startRunning is blocking;
+        //    AVCaptureSession is thread-safe for startRunning/stopRunning).
+        struct SendSession(Retained<AVCaptureSession>);
+        unsafe impl Send for SendSession {}
+
+        let session_clone = SendSession(session.clone());
         let stop_clone = stop.clone();
         std::thread::spawn(move || {
+            let session_clone = session_clone;
             if !stop_clone.load(Ordering::Relaxed) {
                 unsafe {
-                    session_clone.startRunning();
+                    session_clone.0.startRunning();
                 }
             }
         });
 
         Ok(Self {
             session,
-            preview_layer,
+            _preview_layer: preview_layer,
             native_view,
             stop,
         })
+    }
+
+    /// Returns a handle to the embedded `NativeView` for rendering in GPUI.
+    pub fn native_view(&self) -> NativeView {
+        self.native_view.clone()
     }
 
     /// Stops the capture session. Call this from your app's quit handler.
@@ -123,20 +137,22 @@ impl Drop for MacosCameraPreview {
 
 /// Returns the first available video capture device.
 fn discover_camera() -> Option<Retained<AVCaptureDevice>> {
-    let device_types = [
-        AVCaptureDeviceType::BuiltInWideAngleCamera,
-        AVCaptureDeviceType::External,
-    ];
+    let device_types = unsafe {
+        [
+            AVCaptureDeviceTypeBuiltInWideAngleCamera,
+            AVCaptureDeviceTypeExternal,
+        ]
+    };
 
-    let media_type = unsafe { AVMediaType::Video };
+    let media_type = unsafe { AVMediaTypeVideo };
 
     let discovery = unsafe {
         AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(
             &NSArray::from_slice(&device_types),
-            Some(media_type),
+            media_type,
             AVCaptureDevicePosition::Unspecified,
         )
     };
 
-    discovery.devices().firstObject().cloned()
+    unsafe { discovery.devices().firstObject() }
 }

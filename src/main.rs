@@ -2,14 +2,17 @@ mod fallback;
 mod macos;
 mod shared;
 
+#[cfg(not(target_os = "macos"))]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 
+#[cfg(not(target_os = "macos"))]
+use gpui::{img, ObjectFit, RenderImage, Task};
 use gpui::{
-    actions, div, img, point, prelude::*, px, size, App, Bounds, Context, ObjectFit, Render,
-    RenderImage, Task, Window, WindowBounds, WindowOptions,
+    actions, div, point, prelude::*, px, size, App, Bounds, Context, Render, Window,
+    WindowBounds, WindowOptions,
 };
 
 actions!(mirror, [QuitApp]);
@@ -59,9 +62,24 @@ struct MacosCameraView {
 #[cfg(target_os = "macos")]
 impl Render for MacosCameraView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // The native preview layer occupies the whole window.
-        // GPUI content can still be drawn on top if needed.
-        div().w_full().h_full().into_any_element()
+        if let Some(preview) = &self.preview {
+            div()
+                .w_full()
+                .h_full()
+                .child(preview.native_view())
+                .into_any_element()
+        } else {
+            div()
+                .w_full()
+                .h_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .text_xl()
+                .text_color(gpui::rgb(0xffffff))
+                .child("Camera unavailable")
+                .into_any_element()
+        }
     }
 }
 
@@ -75,15 +93,13 @@ fn main() {
 
         #[cfg(target_os = "macos")]
         {
-            let view = cx.new(|cx| {
-                let preview = macos::MacosCameraPreview::new(cx.window(), cx)
+            cx.open_window(options, |window, cx| {
+                let preview = macos::MacosCameraPreview::new(window, cx)
                     .map_err(|e| eprintln!("[macos] failed to start camera preview: {e}"))
                     .ok();
-                MacosCameraView { preview }
-            });
-
-            cx.open_window(options, |_window, _cx| view)
-                .detach_and_log_err(cx);
+                cx.new(|_cx| MacosCameraView { preview })
+            })
+            .detach_and_log_err(cx);
         }
 
         #[cfg(not(target_os = "macos"))]
