@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            bin: target/release/rearview-mirror
+            asset: rearview-mirror-macos
+          - os: ubuntu-latest
+            bin: target/release/rearview-mirror
+            asset: rearview-mirror-linux
+          - os: windows-latest
+            bin: target/release/rearview-mirror.exe
+            asset: rearview-mirror-windows.exe
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev libv4l-dev pkg-config
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Rename binary
+        shell: bash
+        run: cp "${{ matrix.bin }}" "${{ matrix.asset }}"
+
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}
