@@ -15,14 +15,14 @@ jobs:
       matrix:
         include:
           - os: macos-latest
-            bin: target/release/rearview-mirror
-            asset: rearview-mirror-macos
+            bin: target/release/rearview
+            asset: rearview-macos
           - os: ubuntu-latest
-            bin: target/release/rearview-mirror
-            asset: rearview-mirror-linux
+            bin: target/release/rearview
+            asset: rearview-linux
           - os: windows-latest
-            bin: target/release/rearview-mirror.exe
-            asset: rearview-mirror-windows.exe
+            bin: target/release/rearview.exe
+            asset: rearview-windows.exe
 
     runs-on: ${{ matrix.os }}
 
